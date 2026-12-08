@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.18] 2026-12-08
+
+### Fixed
+
+- Stored AWS credentials that STS rejects for any reason (e.g. `InvalidClientTokenId`, `SignatureDoesNotMatch`) are now refreshed. Previously only `ExpiredToken` triggered a refresh; any other STS error was reported as "AWS credentials are valid. Nothing to do." and the broken credentials were kept.
+- When the role saved in `~/.okta-aws` is no longer assigned to you, a warning is printed and you are asked to choose a role, even if only one other role is available. Previously the only remaining role was picked silently, writing another account's credentials under the requested profile name.
+- When Okta returns no AWS roles (or none in the account given by `--account`), the CLI exits with an error instead of repeating the role prompt forever.
+
 ## [0.4.17] 2026-08-28
 
 ### Fixed

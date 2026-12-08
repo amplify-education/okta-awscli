@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import sys
 import xml.etree.ElementTree as ET
 from collections import namedtuple
 from configparser import ConfigParser
@@ -62,17 +63,25 @@ class AwsAuth:
         if self.account:
             roles = [elem for elem in roles if self.account in elem[1]]
         role_info = self.__get_role_info(roles, assertion)
+        if not role_info:
+            scope = " in account %s" % self.account if self.account else ""
+            print("No AWS roles%s are assigned to you in Okta." % scope, file=sys.stderr)
+            sys.exit(1)
+
         if self.role:
             predefined_role = self.__find_predefined_role_from(role_info)
             if predefined_role:
                 self.logger.info("Using predefined role: %s" % self.role)
                 return predefined_role
-            else:
-                self.logger.info("Predefined role, %s, not found in the list of roles assigned to you." % self.role)
-                self.logger.info("Please choose a role.")
-
-        if len(roles) == 1:
-            print("One role found, using role: %s" % roles[0][1])
+            # Prompt even for a single remaining role: picking it silently would write
+            # another account's credentials under this profile's name.
+            print(
+                "WARNING: the saved role %s is not assigned to you. Choose another role or request access to it."
+                % self.role,
+                file=sys.stderr,
+            )
+        elif len(role_info) == 1:
+            print("One role found, using role: %s" % role_info[0][0])
             return role_info[0]
 
         role_options = self.__create_options_from(role_info)
@@ -140,13 +149,13 @@ class AwsAuth:
         try:
             sts.get_caller_identity()
 
-        except (ClientError, NoCredentialsError) as ex:
-            if str(ex) == "Unable to locate credentials":
-                self.logger.info("No credentials have been located. Requesting new credentials.")
-                return False
-            elif ex.response["Error"]["Code"] == "ExpiredToken":
-                self.logger.info("Temporary credentials have expired. Requesting new credentials.")
-                return False
+        except NoCredentialsError:
+            self.logger.info("No credentials have been located. Requesting new credentials.")
+            return False
+        except ClientError as ex:
+            code = ex.response.get("Error", {}).get("Code")
+            self.logger.info("STS rejected the stored credentials (%s). Requesting new credentials.", code)
+            return False
 
         print("AWS credentials are valid. Nothing to do.")
         self.logger.info("STS credentials are valid. Nothing to do.")
