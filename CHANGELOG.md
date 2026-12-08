@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.18] 2026-12-08
+
+### Fixed
+
+- Stored AWS credentials that STS rejects for any reason (e.g. `InvalidClientTokenId`, `SignatureDoesNotMatch`) are now refreshed. Previously only `ExpiredToken` triggered a refresh; any other STS error was reported as "AWS credentials are valid. Nothing to do." and the broken credentials were kept.
+
 ## [0.4.17] 2026-08-28
 
 ### Fixed

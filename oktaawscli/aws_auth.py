@@ -140,13 +140,13 @@ class AwsAuth:
         try:
             sts.get_caller_identity()
 
-        except (ClientError, NoCredentialsError) as ex:
-            if str(ex) == "Unable to locate credentials":
-                self.logger.info("No credentials have been located. Requesting new credentials.")
-                return False
-            elif ex.response["Error"]["Code"] == "ExpiredToken":
-                self.logger.info("Temporary credentials have expired. Requesting new credentials.")
-                return False
+        except NoCredentialsError:
+            self.logger.info("No credentials have been located. Requesting new credentials.")
+            return False
+        except ClientError as ex:
+            code = ex.response.get("Error", {}).get("Code")
+            self.logger.info("STS rejected the stored credentials (%s). Requesting new credentials.", code)
+            return False
 
         print("AWS credentials are valid. Nothing to do.")
         self.logger.info("STS credentials are valid. Nothing to do.")
