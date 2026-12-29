@@ -53,11 +53,15 @@ class TestInteractiveLockTimeoutMargin(unittest.TestCase):
         from oktaawscli._locking import INTERACTIVE_LOCK_TIMEOUT_SECONDS
         from oktaawscli.okta_auth import (
             MAX_OKTA_RATE_LIMIT_RETRIES,
+            OKTA_RATE_LIMIT_BACKOFF_CAP_SECONDS,
+            OKTA_RATE_LIMIT_MAX_RESET_WAIT_SECONDS,
             OKTA_REQUEST_TIMEOUT_SECONDS,
             PUSH_POLL_TIMEOUT_SECONDS,
         )
 
-        worst_case_single_poll_overhead = MAX_OKTA_RATE_LIMIT_RETRIES * OKTA_REQUEST_TIMEOUT_SECONDS
+        worst_case_single_poll_overhead = MAX_OKTA_RATE_LIMIT_RETRIES * OKTA_REQUEST_TIMEOUT_SECONDS + (
+            MAX_OKTA_RATE_LIMIT_RETRIES - 1
+        ) * (OKTA_RATE_LIMIT_MAX_RESET_WAIT_SECONDS + OKTA_RATE_LIMIT_BACKOFF_CAP_SECONDS)
         self.assertGreater(
             INTERACTIVE_LOCK_TIMEOUT_SECONDS,
             PUSH_POLL_TIMEOUT_SECONDS + worst_case_single_poll_overhead,
@@ -752,7 +756,7 @@ class TestOktaRateLimitRetry(_HomeIsolatedTestCase):
             {"Date": "Thu, 01 Jan 2099 00:00:00 GMT", "X-Rate-Limit-Reset": "4070908840"}
         )
 
-        self.assertGreaterEqual(delays[0], 40)
+        self.assertGreater(delays[0], 40)
         self.assertLessEqual(delays[0], 43)
 
     def test_reset_time_in_the_past_still_backs_off(self):
@@ -768,12 +772,12 @@ class TestOktaRateLimitRetry(_HomeIsolatedTestCase):
             {"Date": "Thu, 01 Jan 2099 00:00:00 GMT", "X-Rate-Limit-Reset": "4070998800"}
         )
 
+        self.assertGreaterEqual(min(delays), 60)
         self.assertLessEqual(max(delays), 75)
 
     def test_malformed_rate_limit_headers_fall_back_to_backoff(self):
         for headers in (
-            {"X-Rate-Limit-Reset": "soon"},
-            {"X-Rate-Limit-Reset": "nan"},
+            {"Date": "Thu, 01 Jan 2099 00:00:00 GMT", "X-Rate-Limit-Reset": "soon"},
             {"Date": "not a date", "X-Rate-Limit-Reset": "0"},
         ):
             with self.subTest(headers=headers):

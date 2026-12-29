@@ -58,7 +58,7 @@ class OktaAuth:
         if session_id is not None and not force_fresh_auth and not self.check_for_desync(session_id):
             return session_id
 
-        # 300s timeout accommodates interactive MFA in the holding process.
+        # Long timeout accommodates interactive MFA in the holding process.
         with locked(self.token_path, timeout=INTERACTIVE_LOCK_TIMEOUT_SECONDS):
             refreshed = self.get_cached_session_id()
             if refreshed is not None and refreshed != session_id and not force_fresh_auth:
