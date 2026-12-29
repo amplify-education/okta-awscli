@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.19] 2026-12-29
+
+### Changed
+
+- Okta rate-limit retries now wait until the reset time that Okta sends in `X-Rate-Limit-Reset` (at most 60s), plus jitter. Without that header, the backoff starts at 3-6s (was 1-2s) and each wait is at most 30s. This stops many parallel `okta-awscli` processes from using up their retries before the limit resets.
+- The CLI no longer sleeps after the last rate-limited attempt before it exits.
+- The auth lock timeout is now 900s (was 600s), so it stays longer than the push-approval deadline plus the longer retry waits.
+
 ## [0.4.18] 2026-12-08
 
 ### Fixed
