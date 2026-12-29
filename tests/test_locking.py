@@ -53,11 +53,15 @@ class TestInteractiveLockTimeoutMargin(unittest.TestCase):
         from oktaawscli._locking import INTERACTIVE_LOCK_TIMEOUT_SECONDS
         from oktaawscli.okta_auth import (
             MAX_OKTA_RATE_LIMIT_RETRIES,
+            OKTA_RATE_LIMIT_BACKOFF_CAP_SECONDS,
+            OKTA_RATE_LIMIT_MAX_RESET_WAIT_SECONDS,
             OKTA_REQUEST_TIMEOUT_SECONDS,
             PUSH_POLL_TIMEOUT_SECONDS,
         )
 
-        worst_case_single_poll_overhead = MAX_OKTA_RATE_LIMIT_RETRIES * OKTA_REQUEST_TIMEOUT_SECONDS
+        worst_case_single_poll_overhead = MAX_OKTA_RATE_LIMIT_RETRIES * OKTA_REQUEST_TIMEOUT_SECONDS + (
+            MAX_OKTA_RATE_LIMIT_RETRIES - 1
+        ) * (OKTA_RATE_LIMIT_MAX_RESET_WAIT_SECONDS + OKTA_RATE_LIMIT_BACKOFF_CAP_SECONDS)
         self.assertGreater(
             INTERACTIVE_LOCK_TIMEOUT_SECONDS,
             PUSH_POLL_TIMEOUT_SECONDS + worst_case_single_poll_overhead,
@@ -646,10 +650,11 @@ class TestPrimaryAuthLocking(_HomeIsolatedTestCase):
 class TestOktaRateLimitRetry(_HomeIsolatedTestCase):
     """Okta API call sites retry on E0000047 with backoff before exiting."""
 
-    def _rate_limit_response(self):
+    def _rate_limit_response(self, headers=None):
         from unittest import mock
 
         resp = mock.MagicMock()
+        resp.headers = headers or {}
         resp.json.return_value = {
             "errorCode": "E0000047",
             "errorSummary": "API call exceeded rate limit due to too many requests.",
@@ -717,6 +722,68 @@ class TestOktaRateLimitRetry(_HomeIsolatedTestCase):
         from oktaawscli.okta_auth import MAX_OKTA_RATE_LIMIT_RETRIES
 
         self.assertEqual(mock_get.call_count, MAX_OKTA_RATE_LIMIT_RETRIES)
+
+    def _sleeps_until_exhausted(self, headers=None):
+        """Return the delays slept while every get_apps attempt is rate-limited."""
+        from unittest import mock
+
+        auth = self._make_okta_auth()
+        auth.app = "AWS Prod"
+        with (
+            mock.patch(
+                "oktaawscli.okta_auth.requests.request",
+                return_value=self._rate_limit_response(headers),
+            ),
+            mock.patch("oktaawscli.okta_auth.time.sleep") as mock_sleep,
+            self.assertRaises(SystemExit),
+        ):
+            auth.get_apps("sid")
+        return [call.args[0] for call in mock_sleep.call_args_list]
+
+    def test_backoff_without_reset_header_grows_to_cap(self):
+        delays = self._sleeps_until_exhausted()
+
+        # No sleep after the final attempt: nothing is left to retry.
+        self.assertEqual(len(delays), 4)
+        for delay, floor in zip(delays, [3, 6, 12, 15]):
+            self.assertGreaterEqual(delay, floor)
+            self.assertLessEqual(delay, floor * 2)
+
+    def test_waits_until_okta_reset_time_measured_by_server_clock(self):
+        # The server clock is far from the local clock, so a local-time
+        # calculation cannot produce the 40s wait.
+        delays = self._sleeps_until_exhausted(
+            {"Date": "Thu, 01 Jan 2099 00:00:00 GMT", "X-Rate-Limit-Reset": "4070908840"}
+        )
+
+        self.assertGreater(delays[0], 40)
+        self.assertLessEqual(delays[0], 43)
+
+    def test_reset_time_in_the_past_still_backs_off(self):
+        delays = self._sleeps_until_exhausted(
+            {"Date": "Thu, 01 Jan 2099 00:00:00 GMT", "X-Rate-Limit-Reset": "4070908700"}
+        )
+
+        self.assertGreaterEqual(delays[0], 3)
+        self.assertLessEqual(delays[0], 6)
+
+    def test_distant_reset_time_is_capped(self):
+        delays = self._sleeps_until_exhausted(
+            {"Date": "Thu, 01 Jan 2099 00:00:00 GMT", "X-Rate-Limit-Reset": "4070998800"}
+        )
+
+        self.assertGreaterEqual(min(delays), 60)
+        self.assertLessEqual(max(delays), 75)
+
+    def test_malformed_rate_limit_headers_fall_back_to_backoff(self):
+        for headers in (
+            {"Date": "Thu, 01 Jan 2099 00:00:00 GMT", "X-Rate-Limit-Reset": "soon"},
+            {"Date": "not a date", "X-Rate-Limit-Reset": "0"},
+        ):
+            with self.subTest(headers=headers):
+                delays = self._sleeps_until_exhausted(headers)
+                self.assertGreaterEqual(delays[0], 3)
+                self.assertLessEqual(delays[0], 6)
 
     def test_get_session_retries_on_rate_limit_then_succeeds(self):
         from unittest import mock

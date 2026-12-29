@@ -6,6 +6,7 @@ import random
 import sys
 import time
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin
 
 import requests
@@ -14,7 +15,9 @@ from bs4 import BeautifulSoup as bs
 from oktaawscli._locking import INTERACTIVE_LOCK_TIMEOUT_SECONDS, atomic_write, locked
 
 MAX_OKTA_RATE_LIMIT_RETRIES = 5
-OKTA_RATE_LIMIT_BACKOFF_BASE_SECONDS = 1.0
+OKTA_RATE_LIMIT_BACKOFF_BASE_SECONDS = 3.0
+OKTA_RATE_LIMIT_BACKOFF_CAP_SECONDS = 15.0
+OKTA_RATE_LIMIT_MAX_RESET_WAIT_SECONDS = 60.0
 OKTA_REQUEST_TIMEOUT_SECONDS = 30
 # Okta's own push challenge times out around 5 minutes; match that so we don't
 # fail faster than a human tapping "approve" on their device.
@@ -55,7 +58,7 @@ class OktaAuth:
         if session_id is not None and not force_fresh_auth and not self.check_for_desync(session_id):
             return session_id
 
-        # 300s timeout accommodates interactive MFA in the holding process.
+        # Long timeout accommodates interactive MFA in the holding process.
         with locked(self.token_path, timeout=INTERACTIVE_LOCK_TIMEOUT_SECONDS):
             refreshed = self.get_cached_session_id()
             if refreshed is not None and refreshed != session_id and not force_fresh_auth:
@@ -265,7 +268,7 @@ class OktaAuth:
         while True:
             # Check the deadline before starting a new request, not only after
             # one returns -- a single poll can itself take up to
-            # MAX_OKTA_RATE_LIMIT_RETRIES * OKTA_REQUEST_TIMEOUT_SECONDS under
+            # MAX_OKTA_RATE_LIMIT_RETRIES * OKTA_REQUEST_TIMEOUT_SECONDS plus waits under
             # sustained rate-limiting, which could otherwise push us well past
             # the deadline before it's ever checked.
             remaining = deadline - time.monotonic()
@@ -361,6 +364,25 @@ class OktaAuth:
             self.logger.error(message)
             return True
 
+    @staticmethod
+    def _rate_limit_delay(headers, attempt):
+        """Seconds to wait before retrying a rate-limited request.
+
+        Waits for Okta's advertised reset time, but never less than the
+        exponential backoff: for concurrency limits the reset time is only an
+        estimate. The jitter keeps parallel processes, which all see the same
+        reset time, from retrying together.
+        """
+        backoff = min(OKTA_RATE_LIMIT_BACKOFF_BASE_SECONDS * (2**attempt), OKTA_RATE_LIMIT_BACKOFF_CAP_SECONDS)
+        try:
+            # Both values come from Okta's clock, so local clock skew has no effect.
+            now = parsedate_to_datetime(headers["Date"]).timestamp()
+            until_reset = int(headers["X-Rate-Limit-Reset"]) - now
+        except (KeyError, TypeError, ValueError):
+            until_reset = 0
+        wait = max(backoff, min(until_reset, OKTA_RATE_LIMIT_MAX_RESET_WAIT_SECONDS))
+        return wait + random.uniform(0, backoff)
+
     def _okta_json_request(self, method, path_or_url, context, retry_on_rate_limit=True, **kwargs):
         """Issue an HTTP request against https_base_url + path_or_url (or, if
         path_or_url is already an absolute URL, against that URL directly --
@@ -385,8 +407,9 @@ class OktaAuth:
                 )
                 sys.exit(1)
             if retry_on_rate_limit and isinstance(body, dict) and body.get("errorCode") == "E0000047":
-                delay = OKTA_RATE_LIMIT_BACKOFF_BASE_SECONDS * (2**attempt)
-                delay += random.uniform(0, delay)
+                if attempt + 1 == attempts:
+                    break
+                delay = self._rate_limit_delay(resp.headers, attempt)
                 self.logger.warning(
                     "Okta rate-limited in %s; retrying in %.1fs (attempt %d/%d)",
                     context,
@@ -399,7 +422,7 @@ class OktaAuth:
             self._exit_on_okta_error(body, context)
             return body
         self.logger.error(
-            "Okta API still rate-limited in %s after %d retries; giving up.",
+            "Okta API still rate-limited in %s after %d attempts; giving up.",
             context,
             MAX_OKTA_RATE_LIMIT_RETRIES,
         )
